@@ -5,6 +5,7 @@
 server:
   # HTTP(S) listening port (1 - 65535)
   port: 59898
+  forward-headers-strategy: native
   servlet:
     session:
       # Spring servlet container session timeout (ISO-8601 duration, e.g. 30d, 12h, 60m)

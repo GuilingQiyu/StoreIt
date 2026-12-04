@@ -16,6 +16,12 @@ public interface SessionMapper {
     @Delete("DELETE FROM sessions WHERE id = #{id}")
     int deleteById(String id);
 
+    @Delete("DELETE FROM sessions WHERE username = #{username}")
+    int deleteByUsername(@Param("username") String username);
+
+    @Delete("DELETE FROM sessions WHERE username = #{username} AND id <> #{keepId}")
+    int deleteByUsernameExcept(@Param("username") String username, @Param("keepId") String keepId);
+
     @Delete("DELETE FROM sessions WHERE expires_at < #{now}")
     int deleteExpired(long now);
 }

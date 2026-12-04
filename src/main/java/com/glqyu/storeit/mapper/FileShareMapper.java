@@ -31,9 +31,9 @@ public interface FileShareMapper {
     @Delete("DELETE FROM file_shares WHERE id = #{id} AND user_id = #{userId}")
     int deleteByIdAndUser(@Param("id") long id, @Param("userId") long userId);
 
-    @Delete("DELETE FROM file_shares WHERE user_id = #{userId} AND (file_path = #{path} OR file_path LIKE #{pattern})")
+    @Delete("DELETE FROM file_shares WHERE user_id = #{userId} AND (file_path = #{path} OR file_path LIKE #{pattern} ESCAPE '\\')")
     int deleteTree(@Param("userId") long userId, @Param("path") String path, @Param("pattern") String pattern);
 
-    @Update("UPDATE file_shares SET file_path = #{newPath} || SUBSTR(file_path, LENGTH(#{oldPath}) + 1) WHERE user_id = #{userId} AND (file_path = #{oldPath} OR file_path LIKE #{pattern})")
+    @Update("UPDATE file_shares SET file_path = #{newPath} || SUBSTR(file_path, LENGTH(#{oldPath}) + 1) WHERE user_id = #{userId} AND (file_path = #{oldPath} OR file_path LIKE #{pattern} ESCAPE '\\')")
     int retarget(@Param("userId") long userId, @Param("oldPath") String oldPath, @Param("newPath") String newPath, @Param("pattern") String pattern);
 }

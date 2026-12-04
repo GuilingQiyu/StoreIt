@@ -9,7 +9,9 @@ import com.glqyu.storeit.model.ShareMount;
 import com.glqyu.storeit.model.User;
 import com.glqyu.storeit.service.AuthService;
 import com.glqyu.storeit.service.FileService;
+import com.glqyu.storeit.service.SharePasswordThrottle;
 import com.glqyu.storeit.service.ShareService;
+import com.glqyu.storeit.util.ClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -28,6 +30,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.util.*;
 
@@ -47,15 +50,18 @@ public class ShareController {
     private final FileService fileService;
     private final AuthService authService;
     private final ShareMountMapper shareMountMapper;
+    private final SharePasswordThrottle sharePasswordThrottle;
 
     public ShareController(ShareService shareService,
                            FileService fileService,
                            AuthService authService,
-                           ShareMountMapper shareMountMapper) {
+                           ShareMountMapper shareMountMapper,
+                           SharePasswordThrottle sharePasswordThrottle) {
         this.shareService = shareService;
         this.fileService = fileService;
         this.authService = authService;
         this.shareMountMapper = shareMountMapper;
+        this.sharePasswordThrottle = sharePasswordThrottle;
     }
 
     private User getCurrentUser(HttpServletRequest request) {
@@ -170,8 +176,20 @@ public class ShareController {
                     return ResponseEntity.status(404).body(ApiResponse.fail("该本机分享链接不存在或已过期"));
                 }
                 FileShare share = shareOpt.get();
+                boolean hasPassword = share.getAccessPassword() != null && !share.getAccessPassword().isBlank();
+                String throttleKey = SharePasswordThrottle.key(request, parsed.token);
+                long now = Instant.now().getEpochSecond();
+                if (hasPassword && sharePasswordThrottle.isBlocked(throttleKey, now)) {
+                    return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(ApiResponse.fail(SharePasswordThrottle.TOO_MANY_ATTEMPTS));
+                }
                 if (!shareService.checkPassword(share, password)) {
+                    if (hasPassword && !password.isEmpty()) {
+                        sharePasswordThrottle.recordFailure(throttleKey, now);
+                    }
                     return ResponseEntity.status(403).body(ApiResponse.fail("访问提取码不正确"));
+                }
+                if (hasPassword) {
+                    sharePasswordThrottle.clear(throttleKey);
                 }
                 Optional<User> ownerOpt = authService.findUserById(share.getUserId());
                 String defaultName = share.getFilePath().contains("/")
@@ -182,7 +200,11 @@ public class ShareController {
                 }
                 mount.setMountName(customName.isEmpty() ? defaultName : customName);
                 mount.setPermission(share.getPermission());
-                mount.setOwnerName(ownerOpt.map(User::getUsername).orElse("unknown"));
+                String ownerName = ownerOpt.map(User::getUsername).orElse("unknown");
+                if (!Objects.equals(user.getId(), share.getUserId())) {
+                    ownerName = maskUsername(ownerName);
+                }
+                mount.setOwnerName(ownerName);
                 mount.setDirectory(share.isDirectory());
             } else {
                 // 跨服务器 SFSP 挂载：保存远端服务器地址与 Token
@@ -220,11 +242,12 @@ public class ShareController {
     // ==================== StoreIt Federated Share Protocol (SFSP/1.0) 跨服与共享文件夹读写接口 ====================
 
     @GetMapping("/fed/shares/{token}/manifest")
-    public ResponseEntity<?> getShareManifest(@PathVariable String token,
+    public ResponseEntity<?> getShareManifest(HttpServletRequest request,
+                                              @PathVariable String token,
                                               @RequestParam(value = "password", required = false) String queryPwd,
                                               @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, false);
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, false);
             String name = rs.share.getFilePath().contains("/")
                     ? rs.share.getFilePath().substring(rs.share.getFilePath().lastIndexOf('/') + 1)
                     : rs.share.getFilePath();
@@ -235,11 +258,10 @@ public class ShareController {
             manifest.put("protocol", "SFSP/1.0");
             manifest.put("token", rs.share.getToken());
             manifest.put("name", name);
-            manifest.put("filePath", rs.share.getFilePath());
             manifest.put("isDirectory", rs.share.isDirectory());
             manifest.put("permission", rs.share.getPermission());
             manifest.put("passwordProtected", rs.share.getAccessPassword() != null && !rs.share.getAccessPassword().isBlank());
-            manifest.put("ownerUsername", rs.owner.getUsername());
+            manifest.put("ownerUsername", maskUsername(rs.owner.getUsername()));
             manifest.put("expiry", rs.share.getExpiry());
             manifest.put("maxDownloads", rs.share.getMaxDownloads());
             manifest.put("downloads", rs.share.getDownloads() == null ? 0 : rs.share.getDownloads());
@@ -253,12 +275,13 @@ public class ShareController {
     }
 
     @GetMapping("/fed/shares/{token}/list")
-    public ResponseEntity<?> listSharedFolder(@PathVariable String token,
+    public ResponseEntity<?> listSharedFolder(HttpServletRequest request,
+                                              @PathVariable String token,
                                               @RequestParam(value = "subPath", required = false, defaultValue = "") String subPath,
                                               @RequestParam(value = "password", required = false) String queryPwd,
                                               @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, false);
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, false);
             String cleanSub = sanitizeSubPath(subPath);
             if (!rs.share.isDirectory()) {
                 Resource res = fileService.getResourceForUser(rs.owner, rs.share.getFilePath());
@@ -306,6 +329,8 @@ public class ShareController {
             ));
         } catch (ShareAccessException e) {
             return ResponseEntity.status(e.status).body(Map.of("error", e.getMessage(), "passwordRequired", e.passwordRequired));
+        } catch (NoSuchFileException e) {
+            return ResponseEntity.status(404).body(Map.of("error", "目录不存在"));
         } catch (Exception e) {
             log.warn("List shared folder failed: {}", e.toString());
             return ResponseEntity.badRequest().body(Map.of("error", "无法读取共享目录"));
@@ -313,13 +338,14 @@ public class ShareController {
     }
 
     @GetMapping("/fed/shares/{token}/preview")
-    public ResponseEntity<?> previewSharedFile(@PathVariable String token,
+    public ResponseEntity<?> previewSharedFile(HttpServletRequest request,
+                                               @PathVariable String token,
                                                @RequestParam(value = "subPath", required = false, defaultValue = "") String subPath,
                                                @RequestParam(value = "password", required = false) String queryPwd,
                                                @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                                @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, false);
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, false);
             String targetOwnerRel = rs.share.isDirectory()
                     ? joinSharePath(rs.share.getFilePath(), sanitizeSubPath(subPath))
                     : rs.share.getFilePath();
@@ -372,12 +398,16 @@ public class ShareController {
     }
 
     @GetMapping("/fed/shares/{token}/download")
-    public ResponseEntity<?> downloadSharedFile(@PathVariable String token,
+    public ResponseEntity<?> downloadSharedFile(HttpServletRequest request,
+                                                @PathVariable String token,
                                                 @RequestParam(value = "subPath", required = false, defaultValue = "") String subPath,
                                                 @RequestParam(value = "password", required = false) String queryPwd,
                                                 @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, false);
+            String clientIp = ClientIpResolver.resolve(request);
+            boolean hasRange = request.getHeader(HttpHeaders.RANGE) != null
+                    && !request.getHeader(HttpHeaders.RANGE).isBlank();
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, false, hasRange, clientIp);
             String targetOwnerRel = rs.share.isDirectory()
                     ? joinSharePath(rs.share.getFilePath(), sanitizeSubPath(subPath))
                     : rs.share.getFilePath();
@@ -385,10 +415,11 @@ public class ShareController {
             if (!r.exists() || r.getFile().isDirectory()) {
                 return ResponseEntity.status(404).body(Map.of("error", "文件不存在"));
             }
-            if (!shareService.consumeDownload(rs.share.getId())) {
+            if (!shareService.acquireDownload(rs.share, clientIp, hasRange)) {
                 return ResponseEntity.status(404).body(Map.of("error", "分享下载次数已耗尽或已过期"));
             }
             return ResponseEntity.ok()
+                    .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                     .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename*=UTF-8''" + encode(r.getFilename()))
                     .contentType(MediaType.APPLICATION_OCTET_STREAM)
                     .body(r);
@@ -400,13 +431,14 @@ public class ShareController {
     }
 
     @GetMapping("/fed/shares/{token}/zip")
-    public ResponseEntity<?> downloadSharedZip(@PathVariable String token,
+    public ResponseEntity<?> downloadSharedZip(HttpServletRequest request,
+                                               @PathVariable String token,
                                                @RequestParam(value = "subPath", required = false, defaultValue = "") String subPath,
                                                @RequestParam(value = "password", required = false) String queryPwd,
                                                @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                                HttpServletResponse response) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, false);
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, false);
             String targetOwnerRel = rs.share.isDirectory()
                     ? joinSharePath(rs.share.getFilePath(), sanitizeSubPath(subPath))
                     : rs.share.getFilePath();
@@ -435,16 +467,19 @@ public class ShareController {
     }
 
     @GetMapping("/fed/shares/{token}/content")
-    public ResponseEntity<?> getSharedFileContent(@PathVariable String token,
+    public ResponseEntity<?> getSharedFileContent(HttpServletRequest request,
+                                                  @PathVariable String token,
                                                   @RequestParam(value = "subPath", required = false, defaultValue = "") String subPath,
                                                   @RequestParam(value = "password", required = false) String queryPwd,
                                                   @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, false);
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, false);
+            String cleanSub = sanitizeSubPath(subPath);
             String targetOwnerRel = rs.share.isDirectory()
-                    ? joinSharePath(rs.share.getFilePath(), sanitizeSubPath(subPath))
+                    ? joinSharePath(rs.share.getFilePath(), cleanSub)
                     : rs.share.getFilePath();
             Map<String, Object> content = fileService.readTextFile(rs.owner, targetOwnerRel);
+            content.put("path", rs.share.isDirectory() ? cleanSub : "");
             content.put("permission", rs.share.getPermission());
             return ResponseEntity.ok(content);
         } catch (ShareAccessException e) {
@@ -457,16 +492,18 @@ public class ShareController {
     // --- 以下为需要 READ_WRITE (读写) 权限的共享操作接口 ---
 
     @RequestMapping(value = "/fed/shares/{token}/content", method = {RequestMethod.PUT, RequestMethod.POST})
-    public ResponseEntity<?> saveSharedFileContent(@PathVariable String token,
+    public ResponseEntity<?> saveSharedFileContent(HttpServletRequest request,
+                                                   @PathVariable String token,
                                                    @RequestParam(value = "password", required = false) String queryPwd,
                                                    @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                                    @RequestBody Map<String, Object> payload) {
         try {
             String pwd = queryPwd != null ? queryPwd : (headerPwd != null ? headerPwd : (payload.get("password") != null ? String.valueOf(payload.get("password")) : null));
-            ResolvedShare rs = resolveAndAuthorize(token, pwd, true);
+            ResolvedShare rs = resolveAndAuthorize(request, token, pwd, true);
             String subPath = payload.get("subPath") != null ? String.valueOf(payload.get("subPath")) : "";
+            String cleanSub = sanitizeSubPath(subPath);
             String targetOwnerRel = rs.share.isDirectory()
-                    ? joinSharePath(rs.share.getFilePath(), sanitizeSubPath(subPath))
+                    ? joinSharePath(rs.share.getFilePath(), cleanSub)
                     : rs.share.getFilePath();
             String content = payload.get("content") != null ? String.valueOf(payload.get("content")) : "";
             String charset = payload.get("charset") != null ? String.valueOf(payload.get("charset")) : null;
@@ -477,6 +514,7 @@ public class ShareController {
                 } catch (NumberFormatException ignored) {}
             }
             Map<String, Object> saved = fileService.saveTextFile(rs.owner, targetOwnerRel, content, expectedModifiedTime, charset);
+            saved.put("path", rs.share.isDirectory() ? cleanSub : "");
             return ResponseEntity.ok(Map.of("success", true, "message", "共享文件已保存", "file", saved));
         } catch (ShareAccessException e) {
             return ResponseEntity.status(e.status).body(Map.of("error", e.getMessage()));
@@ -491,14 +529,15 @@ public class ShareController {
     }
 
     @PostMapping(value = "/fed/shares/{token}/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public ResponseEntity<?> uploadToSharedFolder(@PathVariable String token,
+    public ResponseEntity<?> uploadToSharedFolder(HttpServletRequest request,
+                                                  @PathVariable String token,
                                                   @RequestParam(value = "subPath", required = false, defaultValue = "") String subPath,
                                                   @RequestParam(value = "conflictStrategy", required = false, defaultValue = "rename") String conflictStrategy,
                                                   @RequestParam(value = "password", required = false) String queryPwd,
                                                   @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                                   @RequestParam("file") MultipartFile file) {
         try {
-            ResolvedShare rs = resolveAndAuthorize(token, queryPwd != null ? queryPwd : headerPwd, true);
+            ResolvedShare rs = resolveAndAuthorize(request, token, queryPwd != null ? queryPwd : headerPwd, true);
             if (!rs.share.isDirectory()) {
                 return ResponseEntity.badRequest().body(Map.of("error", "单文件共享不支持上传子文件"));
             }
@@ -521,13 +560,14 @@ public class ShareController {
     }
 
     @PostMapping("/fed/shares/{token}/mkdir")
-    public ResponseEntity<?> createSharedSubfolder(@PathVariable String token,
+    public ResponseEntity<?> createSharedSubfolder(HttpServletRequest request,
+                                                   @PathVariable String token,
                                                    @RequestParam(value = "password", required = false) String queryPwd,
                                                    @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                                    @RequestBody Map<String, String> payload) {
         try {
             String pwd = queryPwd != null ? queryPwd : (headerPwd != null ? headerPwd : payload.get("password"));
-            ResolvedShare rs = resolveAndAuthorize(token, pwd, true);
+            ResolvedShare rs = resolveAndAuthorize(request, token, pwd, true);
             if (!rs.share.isDirectory()) {
                 return ResponseEntity.badRequest().body(Map.of("error", "单文件共享不支持新建子文件夹"));
             }
@@ -548,13 +588,14 @@ public class ShareController {
     }
 
     @PostMapping("/fed/shares/{token}/create-file")
-    public ResponseEntity<?> createSharedBlankFile(@PathVariable String token,
+    public ResponseEntity<?> createSharedBlankFile(HttpServletRequest request,
+                                                   @PathVariable String token,
                                                    @RequestParam(value = "password", required = false) String queryPwd,
                                                    @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                                    @RequestBody Map<String, String> payload) {
         try {
             String pwd = queryPwd != null ? queryPwd : (headerPwd != null ? headerPwd : payload.get("password"));
-            ResolvedShare rs = resolveAndAuthorize(token, pwd, true);
+            ResolvedShare rs = resolveAndAuthorize(request, token, pwd, true);
             if (!rs.share.isDirectory()) {
                 return ResponseEntity.badRequest().body(Map.of("error", "单文件共享不支持新建子文件"));
             }
@@ -577,13 +618,14 @@ public class ShareController {
     }
 
     @PostMapping("/fed/shares/{token}/delete")
-    public ResponseEntity<?> deleteSharedItem(@PathVariable String token,
+    public ResponseEntity<?> deleteSharedItem(HttpServletRequest request,
+                                              @PathVariable String token,
                                               @RequestParam(value = "password", required = false) String queryPwd,
                                               @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                               @RequestBody Map<String, String> payload) {
         try {
             String pwd = queryPwd != null ? queryPwd : (headerPwd != null ? headerPwd : payload.get("password"));
-            ResolvedShare rs = resolveAndAuthorize(token, pwd, true);
+            ResolvedShare rs = resolveAndAuthorize(request, token, pwd, true);
             if (!rs.share.isDirectory()) {
                 return ResponseEntity.badRequest().body(Map.of("error", "不允许删除共享根文件本身"));
             }
@@ -602,13 +644,14 @@ public class ShareController {
     }
 
     @PostMapping("/fed/shares/{token}/rename")
-    public ResponseEntity<?> renameSharedItem(@PathVariable String token,
+    public ResponseEntity<?> renameSharedItem(HttpServletRequest request,
+                                              @PathVariable String token,
                                               @RequestParam(value = "password", required = false) String queryPwd,
                                               @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd,
                                               @RequestBody Map<String, String> payload) {
         try {
             String pwd = queryPwd != null ? queryPwd : (headerPwd != null ? headerPwd : payload.get("password"));
-            ResolvedShare rs = resolveAndAuthorize(token, pwd, true);
+            ResolvedShare rs = resolveAndAuthorize(request, token, pwd, true);
             if (!rs.share.isDirectory()) {
                 return ResponseEntity.badRequest().body(Map.of("error", "不允许重命名共享根文件"));
             }
@@ -650,14 +693,38 @@ public class ShareController {
         }
     }
 
-    private ResolvedShare resolveAndAuthorize(String token, String providedPassword, boolean requireWrite) throws ShareAccessException {
-        Optional<FileShare> opt = shareService.validateToken(token);
+    private ResolvedShare resolveAndAuthorize(HttpServletRequest request,
+                                              String token,
+                                              String providedPassword,
+                                              boolean requireWrite) throws ShareAccessException {
+        return resolveAndAuthorize(request, token, providedPassword, requireWrite, false, ClientIpResolver.resolve(request));
+    }
+
+    private ResolvedShare resolveAndAuthorize(HttpServletRequest request,
+                                              String token,
+                                              String providedPassword,
+                                              boolean requireWrite,
+                                              boolean hasRangeHeader,
+                                              String clientIp) throws ShareAccessException {
+        Optional<FileShare> opt = shareService.findValidShareForRequest(token, clientIp, hasRangeHeader);
         if (opt.isEmpty()) {
             throw new ShareAccessException(404, "分享链接不存在、已过期或已达到下载上限", false);
         }
         FileShare share = opt.get();
+        boolean hasPassword = share.getAccessPassword() != null && !share.getAccessPassword().isBlank();
+        String throttleKey = SharePasswordThrottle.key(request, token);
+        long now = Instant.now().getEpochSecond();
+        if (hasPassword && sharePasswordThrottle.isBlocked(throttleKey, now)) {
+            throw new ShareAccessException(429, SharePasswordThrottle.TOO_MANY_ATTEMPTS, false);
+        }
         if (!shareService.checkPassword(share, providedPassword)) {
+            if (hasPassword && providedPassword != null && !providedPassword.trim().isEmpty()) {
+                sharePasswordThrottle.recordFailure(throttleKey, now);
+            }
             throw new ShareAccessException(403, "需要输入正确的访问提取码", true);
+        }
+        if (hasPassword) {
+            sharePasswordThrottle.clear(throttleKey);
         }
         if (requireWrite && !"READ_WRITE".equalsIgnoreCase(share.getPermission())) {
             throw new ShareAccessException(403, "该共享为只读权限 (R)，不允许上传或修改", false);
@@ -665,6 +732,17 @@ public class ShareController {
         User owner = authService.findUserById(share.getUserId())
                 .orElseThrow(() -> new ShareAccessException(404, "分享所属用户不存在", false));
         return new ResolvedShare(share, owner);
+    }
+
+    private static String maskUsername(String username) {
+        if (username == null || username.isBlank()) {
+            return "***";
+        }
+        String u = username.trim();
+        if (u.length() <= 2) {
+            return u.charAt(0) + "***";
+        }
+        return u.charAt(0) + "***" + u.charAt(u.length() - 1);
     }
 
     private static String sanitizeSubPath(String subPath) throws ShareAccessException {

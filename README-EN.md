@@ -44,7 +44,7 @@ Core Defaults:
 Prerequisites: JDK 21, Maven (plus Node.js 20+ if rebuilding frontend source)
 
 - Build: `mvn package` (runs integration tests; pre-built frontend static assets are already included in `src/main/resources/static/`. To rebuild the frontend from source, run `npm run export` in `frontend/` first)
-- Run: `java -jar target/storeit-2.1.1.jar`
+- Run: `java -jar target/storeit-2.1.2.jar`
 
 ### Frontend Development & Build
 1. Enter frontend folder: `cd frontend`

@@ -3,19 +3,27 @@ package com.glqyu.storeit.service;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.io.FilenameUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import com.glqyu.storeit.config.AppProperties;
@@ -28,6 +36,7 @@ import com.glqyu.storeit.model.User;
 
 @Service
 public class FileService {
+    private static final Logger log = LoggerFactory.getLogger(FileService.class);
     public static final String QUOTA_EXCEEDED = "存储配额不足";
     public static final String MOVE_INTO_SELF = "不能移动到自身内部";
     public static final String MOVE_EXISTS = "目标已存在";
@@ -47,13 +56,27 @@ public class FileService {
     private final FileMetadataMapper metaMapper;
     private final FavoriteMapper favoriteMapper;
     private final FileShareMapper shareMapper;
+    private final TransactionTemplate transactionTemplate;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ConcurrentHashMap<Long, Object> userLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, ConcurrentHashMap<String, Long>> reservedUploads = new ConcurrentHashMap<>();
+    private final Set<Long> hydratedReservationUsers = ConcurrentHashMap.newKeySet();
 
-    public FileService(AppProperties props, FileMetadataMapper metaMapper, FavoriteMapper favoriteMapper, FileShareMapper shareMapper) {
+    public FileService(AppProperties props,
+                       FileMetadataMapper metaMapper,
+                       FavoriteMapper favoriteMapper,
+                       FileShareMapper shareMapper,
+                       TransactionTemplate transactionTemplate) {
         this.props = props;
         this.metaMapper = metaMapper;
         this.favoriteMapper = favoriteMapper;
         this.shareMapper = shareMapper;
+        this.transactionTemplate = transactionTemplate;
         ensureStorage();
+    }
+
+    public Object getUserLock(long userId) {
+        return userLocks.computeIfAbsent(userId, k -> new Object());
     }
 
     private void ensureStorage() {
@@ -89,16 +112,18 @@ public class FileService {
 
     public FileListResponse list(User user, String relativePath) throws IOException {
         if (!isSafePath(user, relativePath)) throw new IOException("unsafe path");
-        
+        String cleanRel = relativePath == null ? "" : relativePath;
+
         Path base = getUserRoot(user);
-        Path dir = base.resolve(relativePath == null ? "" : relativePath).normalize();
-        if (!Files.exists(dir)) {
-            Files.createDirectories(dir);
+        Files.createDirectories(base);
+        Path dir = cleanRel.isEmpty() ? base : base.resolve(cleanRel).normalize();
+        if (!Files.exists(dir) || !Files.isDirectory(dir)) {
+            throw new NoSuchFileException(cleanRel);
         }
 
-        syncMetadata(user, relativePath, dir);
+        syncMetadata(user, cleanRel, dir);
 
-        List<FileMetadata> metas = metaMapper.findByUserIdAndParentPath(user.getId(), relativePath == null ? "" : relativePath);
+        List<FileMetadata> metas = metaMapper.findByUserIdAndParentPath(user.getId(), cleanRel);
         
         List<FileListResponse.Item> items = metas.stream()
                 .filter(m -> !".chunks".equals(m.getName()) && (m.getPath() == null || !m.getPath().startsWith(".chunks")))
@@ -117,26 +142,30 @@ public class FileService {
                 .thenComparing(i -> i.getName().toLowerCase()));
         
         FileListResponse res = new FileListResponse();
-        res.setCurrentPath(relativePath == null ? "" : relativePath);
+        res.setCurrentPath(cleanRel);
         res.setItems(items);
         return res;
     }
 
     private void syncMetadata(User user, String parentPath, Path dir) {
         try {
-            List<FileMetadata> dbFiles = metaMapper.findByUserIdAndParentPath(user.getId(), parentPath == null ? "" : parentPath);
+            String cleanParent = parentPath == null ? "" : parentPath;
+            List<FileMetadata> dbFiles = metaMapper.findByUserIdAndParentPath(user.getId(), cleanParent);
             File[] diskFiles = dir.toFile().listFiles();
             if (diskFiles == null) return;
 
             List<String> diskFileNames = new ArrayList<>();
+            List<FileMetadata> toInsert = new ArrayList<>();
+            List<FileMetadata> toUpdate = new ArrayList<>();
+            List<String> toDeletePaths = new ArrayList<>();
 
             for (File f : diskFiles) {
                 String name = f.getName();
                 if (".chunks".equals(name) || (name.startsWith(".") && f.isDirectory())) continue;
                 diskFileNames.add(name);
-                
+
                 Optional<FileMetadata> existing = dbFiles.stream().filter(m -> m.getName().equals(name)).findFirst();
-                
+
                 if (existing.isPresent()) {
                     FileMetadata m = existing.get();
                     boolean missingType = !f.isDirectory() && (m.getContentType() == null || m.getContentType().isEmpty());
@@ -144,30 +173,43 @@ public class FileService {
                         m.setSize(f.isDirectory() ? 0 : f.length());
                         m.setLastModified(f.lastModified() / 1000);
                         if (missingType) m.setContentType(detectContentType(name));
-                        metaMapper.update(m);
+                        toUpdate.add(m);
                     }
                 } else {
                     FileMetadata m = new FileMetadata();
                     m.setUserId(user.getId());
-                    m.setPath((parentPath == null || parentPath.isEmpty()) ? name : parentPath + "/" + name);
+                    m.setPath(cleanParent.isEmpty() ? name : cleanParent + "/" + name);
                     m.setName(name);
                     m.setDirectory(f.isDirectory());
                     m.setSize(f.isDirectory() ? 0 : f.length());
                     m.setLastModified(f.lastModified() / 1000);
                     m.setContentType(f.isDirectory() ? null : detectContentType(name));
-                    m.setParentPath(parentPath == null ? "" : parentPath);
-                    metaMapper.insert(m);
+                    m.setParentPath(cleanParent);
+                    toInsert.add(m);
                 }
             }
 
             for (FileMetadata m : dbFiles) {
                 if (!diskFileNames.contains(m.getName())) {
-                    metaMapper.deleteByPath(user.getId(), m.getPath());
+                    toDeletePaths.add(m.getPath());
                 }
             }
-            
+
+            if (!toInsert.isEmpty() || !toUpdate.isEmpty() || !toDeletePaths.isEmpty()) {
+                transactionTemplate.executeWithoutResult(status -> {
+                    for (FileMetadata m : toUpdate) {
+                        metaMapper.update(m);
+                    }
+                    for (FileMetadata m : toInsert) {
+                        metaMapper.insert(m);
+                    }
+                    for (String p : toDeletePaths) {
+                        metaMapper.deleteByPath(user.getId(), p);
+                    }
+                });
+            }
         } catch (Exception e) {
-            e.printStackTrace();
+            log.warn("Failed to sync metadata for '{}': {}", parentPath, e.toString());
         }
     }
 
@@ -178,45 +220,47 @@ public class FileService {
     public String saveFile(User user, String directory, MultipartFile file, String conflictStrategy) throws IOException {
         if (!isSafePath(user, directory)) throw new IOException("unsafe path");
         String originalName = FilenameUtils.getName(file.getOriginalFilename());
-        String fileName = originalName;
-        Path base = getUserRoot(user);
-        Path dir = base.resolve(directory == null ? "" : directory).normalize();
-        Files.createDirectories(dir);
-        Path dest = dir.resolve(fileName);
+        synchronized (getUserLock(user.getId())) {
+            String fileName = originalName;
+            Path base = getUserRoot(user);
+            Path dir = base.resolve(directory == null ? "" : directory).normalize();
+            Files.createDirectories(dir);
+            Path dest = dir.resolve(fileName);
 
-        boolean overwrite = "overwrite".equalsIgnoreCase(conflictStrategy);
-        if (overwrite && Files.exists(dest) && !Files.isDirectory(dest)) {
-            long existingSize = Files.size(dest);
-            long netIncoming = Math.max(0L, file.getSize() - existingSize);
-            enforceQuota(user, netIncoming);
-            if (dir.toFile().getUsableSpace() < netIncoming) {
-                throw new IOException("磁盘空间不足");
+            boolean overwrite = "overwrite".equalsIgnoreCase(conflictStrategy);
+            if (overwrite && Files.exists(dest) && !Files.isDirectory(dest)) {
+                long existingSize = Files.size(dest);
+                long netIncoming = Math.max(0L, file.getSize() - existingSize);
+                enforceQuota(user, netIncoming);
+                if (dir.toFile().getUsableSpace() < netIncoming) {
+                    throw new IOException("磁盘空间不足");
+                }
+                try (java.io.InputStream in = file.getInputStream()) {
+                    Files.copy(in, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } else {
+                // 自动重命名逻辑（兼容无扩展名文件，避免产生尾随点）
+                int count = 1;
+                String baseName = FilenameUtils.getBaseName(originalName);
+                String extension = FilenameUtils.getExtension(originalName);
+                String extSuffix = (extension == null || extension.isEmpty()) ? "" : "." + extension;
+                while (Files.exists(dest)) {
+                    fileName = baseName + " (" + count++ + ")" + extSuffix;
+                    dest = dir.resolve(fileName);
+                }
+                if (!isSafePath(user, directory)) throw new IOException("unsafe path");
+                enforceQuota(user, file.getSize());
+                if (dir.toFile().getUsableSpace() < file.getSize()) {
+                    throw new IOException("磁盘空间不足");
+                }
+                file.transferTo(dest);
             }
-            try (java.io.InputStream in = file.getInputStream()) {
-                Files.copy(in, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-        } else {
-            // 自动重命名逻辑（兼容无扩展名文件，避免产生尾随点）
-            int count = 1;
-            String baseName = FilenameUtils.getBaseName(originalName);
-            String extension = FilenameUtils.getExtension(originalName);
-            String extSuffix = (extension == null || extension.isEmpty()) ? "" : "." + extension;
-            while (Files.exists(dest)) {
-                fileName = baseName + " (" + count++ + ")" + extSuffix;
-                dest = dir.resolve(fileName);
-            }
-            if (!isSafePath(user, directory)) throw new IOException("unsafe path");
-            enforceQuota(user, file.getSize());
-            if (dir.toFile().getUsableSpace() < file.getSize()) {
-                throw new IOException("磁盘空间不足");
-            }
-            file.transferTo(dest);
+
+            ensureParentDirectoriesMetadata(user, directory);
+            updateSingleFileMetadata(user, directory, dest.toFile());
+
+            return (directory == null || directory.isEmpty()) ? fileName : directory + "/" + fileName;
         }
-
-        ensureParentDirectoriesMetadata(user, directory);
-        updateSingleFileMetadata(user, directory, dest.toFile());
-
-        return (directory == null || directory.isEmpty()) ? fileName : directory + "/" + fileName;
     }
 
     public Resource getResource(User user, String relativePath) throws IOException {
@@ -228,67 +272,87 @@ public class FileService {
     }
 
     public String saveChunkedFile(User user, String directory, String fileName, Path chunksDir, int totalChunks, long fileSize) throws IOException {
-        return saveChunkedFile(user, directory, fileName, chunksDir, totalChunks, fileSize, "rename");
+        return saveChunkedFile(user, null, directory, fileName, chunksDir, totalChunks, fileSize, "rename");
     }
 
     public String saveChunkedFile(User user, String directory, String fileName, Path chunksDir, int totalChunks, long fileSize, String conflictStrategy) throws IOException {
+        return saveChunkedFile(user, null, directory, fileName, chunksDir, totalChunks, fileSize, conflictStrategy);
+    }
+
+    public String saveChunkedFile(User user, String uploadId, String directory, String fileName, Path chunksDir, int totalChunks, long fileSize, String conflictStrategy) throws IOException {
         if (!isSafePath(user, directory)) throw new IOException("unsafe path");
 
-        Path base = getUserRoot(user);
-        Path dir = base.resolve(directory == null ? "" : directory).normalize();
-        Files.createDirectories(dir);
-
-        String originalName = FilenameUtils.getName(fileName);
-        String finalFileName = originalName;
-        Path dest = dir.resolve(finalFileName);
-
-        boolean overwrite = "overwrite".equalsIgnoreCase(conflictStrategy);
-        if (overwrite && Files.exists(dest) && !Files.isDirectory(dest)) {
-            long existingSize = Files.size(dest);
-            long netIncoming = Math.max(0L, fileSize - existingSize);
-            enforceQuota(user, netIncoming);
-            if (dir.toFile().getUsableSpace() < netIncoming) {
-                throw new IOException("磁盘空间不足");
-            }
-        } else {
-            enforceQuota(user, fileSize);
-            int count = 1;
-            String baseName = FilenameUtils.getBaseName(originalName);
-            String extension = FilenameUtils.getExtension(originalName);
-            String extSuffix = (extension == null || extension.isEmpty()) ? "" : "." + extension;
-            while (Files.exists(dest)) {
-                finalFileName = baseName + " (" + count++ + ")" + extSuffix;
-                dest = dir.resolve(finalFileName);
-            }
-            if (dir.toFile().getUsableSpace() < fileSize) {
-                throw new IOException("磁盘空间不足");
-            }
-        }
-
-        try (java.io.OutputStream out = Files.newOutputStream(dest,
-                java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-                java.nio.file.StandardOpenOption.WRITE)) {
-            for (int i = 0; i < totalChunks; i++) {
-                Path partFile = chunksDir.resolve(i + ".part");
-                if (!Files.exists(partFile)) {
-                    if (!overwrite) Files.deleteIfExists(dest);
-                    throw new IOException("Missing chunk: " + i);
+        Path mergedTmp = chunksDir.resolve(".merged.tmp");
+        long writtenBytes = 0L;
+        try {
+            try (java.io.OutputStream out = Files.newOutputStream(mergedTmp,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.StandardOpenOption.WRITE)) {
+                for (int i = 0; i < totalChunks; i++) {
+                    Path partFile = chunksDir.resolve(i + ".part");
+                    if (!Files.exists(partFile)) {
+                        throw new IOException("Missing chunk: " + i);
+                    }
+                    writtenBytes += Files.copy(partFile, out);
                 }
-                Files.copy(partFile, out);
+            }
+            if (writtenBytes != fileSize) {
+                throw new IOException("分片大小校验失败");
+            }
+
+            String resolvedRelPath;
+            synchronized (getUserLock(user.getId())) {
+                Path base = getUserRoot(user);
+                Path dir = base.resolve(directory == null ? "" : directory).normalize();
+                Files.createDirectories(dir);
+
+                String originalName = FilenameUtils.getName(fileName);
+                String finalFileName = originalName;
+                Path dest = dir.resolve(finalFileName);
+
+                boolean overwrite = "overwrite".equalsIgnoreCase(conflictStrategy);
+                if (overwrite && Files.exists(dest) && !Files.isDirectory(dest)) {
+                    long existingSize = Files.size(dest);
+                    long netIncoming = Math.max(0L, fileSize - existingSize);
+                    enforceQuota(user, netIncoming, uploadId);
+                    if (dir.toFile().getUsableSpace() < netIncoming) {
+                        throw new IOException("磁盘空间不足");
+                    }
+                } else {
+                    enforceQuota(user, fileSize, uploadId);
+                    int count = 1;
+                    String baseName = FilenameUtils.getBaseName(originalName);
+                    String extension = FilenameUtils.getExtension(originalName);
+                    String extSuffix = (extension == null || extension.isEmpty()) ? "" : "." + extension;
+                    while (Files.exists(dest)) {
+                        finalFileName = baseName + " (" + count++ + ")" + extSuffix;
+                        dest = dir.resolve(finalFileName);
+                    }
+                    if (dir.toFile().getUsableSpace() < fileSize) {
+                        throw new IOException("磁盘空间不足");
+                    }
+                }
+
+                Files.move(mergedTmp, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                ensureParentDirectoriesMetadata(user, directory);
+                updateSingleFileMetadata(user, directory, dest.toFile());
+                releaseChunkedUpload(user.getId(), uploadId);
+                resolvedRelPath = (directory == null || directory.isEmpty()) ? finalFileName : directory + "/" + finalFileName;
+            }
+
+            try (java.util.stream.Stream<Path> walk = Files.walk(chunksDir)) {
+                walk.sorted(Comparator.reverseOrder())
+                    .map(Path::toFile)
+                    .forEach(File::delete);
+            }
+            return resolvedRelPath;
+        } finally {
+            try {
+                Files.deleteIfExists(mergedTmp);
+            } catch (IOException ignored) {
             }
         }
-
-        ensureParentDirectoriesMetadata(user, directory);
-        updateSingleFileMetadata(user, directory, dest.toFile());
-
-        try (java.util.stream.Stream<Path> walk = Files.walk(chunksDir)) {
-             walk.sorted(Comparator.reverseOrder())
-                 .map(Path::toFile)
-                 .forEach(File::delete);
-        }
-
-        return (directory == null || directory.isEmpty()) ? finalFileName : directory + "/" + finalFileName;
     }
 
     public void cleanStaleChunks() {
@@ -305,6 +369,8 @@ public class FileService {
                         uploadDirs.filter(Files::isDirectory).forEach(uploadDir -> {
                             try {
                                 if (Files.getLastModifiedTime(uploadDir).toMillis() < cutoff) {
+                                    String staleId = uploadDir.getFileName().toString();
+                                    releaseUploadByIdAcrossAllUsers(staleId);
                                     try (java.util.stream.Stream<Path> walk = Files.walk(uploadDir)) {
                                         walk.sorted(Comparator.reverseOrder())
                                             .map(Path::toFile)
@@ -337,7 +403,7 @@ public class FileService {
         validateUploadInit(user, directory, fileName, fileSize, "rename");
     }
 
-    public void validateUploadInit(User user, String directory, String fileName, long fileSize, String conflictStrategy) throws IOException {
+    public long validateUploadInit(User user, String directory, String fileName, long fileSize, String conflictStrategy) throws IOException {
         String safeName = FilenameUtils.getName(fileName == null ? "" : fileName.trim());
         if (safeName.isEmpty() || ".".equals(safeName) || "..".equals(safeName) || fileSize < 0) {
             throw new IOException("无效路径");
@@ -358,6 +424,34 @@ public class FileService {
         enforceQuota(user, netSize);
         if (base.toFile().getUsableSpace() < netSize) {
             throw new IOException("磁盘空间不足");
+        }
+        return netSize;
+    }
+
+    public long reserveChunkedUpload(User user, String uploadId, String directory, String fileName, long fileSize, String conflictStrategy) throws IOException {
+        synchronized (getUserLock(user.getId())) {
+            long netSize = validateUploadInit(user, directory, fileName, fileSize, conflictStrategy);
+            reservedUploads.computeIfAbsent(user.getId(), k -> new ConcurrentHashMap<>()).put(uploadId, netSize);
+            return netSize;
+        }
+    }
+
+    public void releaseChunkedUpload(long userId, String uploadId) {
+        if (uploadId == null || uploadId.isBlank()) {
+            return;
+        }
+        ConcurrentHashMap<String, Long> userMap = reservedUploads.get(userId);
+        if (userMap != null) {
+            userMap.remove(uploadId);
+        }
+    }
+
+    private void releaseUploadByIdAcrossAllUsers(String uploadId) {
+        if (uploadId == null || uploadId.isBlank()) {
+            return;
+        }
+        for (ConcurrentHashMap<String, Long> userMap : reservedUploads.values()) {
+            userMap.remove(uploadId);
         }
     }
 
@@ -551,14 +645,16 @@ public class FileService {
         if (newBytes.length > MAX_EDITABLE_TEXT_BYTES) {
             throw new IOException("文本内容超过 5 MB 上限");
         }
-        long oldSize = Files.size(target);
-        long delta = newBytes.length - oldSize;
-        if (delta > 0) {
-            enforceQuota(user, delta);
+        synchronized (getUserLock(user.getId())) {
+            long oldSize = Files.size(target);
+            long delta = newBytes.length - oldSize;
+            if (delta > 0) {
+                enforceQuota(user, delta);
+            }
+            Files.write(target, newBytes);
+            String parent = relativePath.contains("/") ? relativePath.substring(0, relativePath.lastIndexOf('/')) : "";
+            updateSingleFileMetadata(user, parent, target.toFile());
         }
-        Files.write(target, newBytes);
-        String parent = relativePath.contains("/") ? relativePath.substring(0, relativePath.lastIndexOf('/')) : "";
-        updateSingleFileMetadata(user, parent, target.toFile());
 
         java.util.Map<String, Object> res = new java.util.HashMap<>();
         res.put("path", relativePath);
@@ -614,15 +710,27 @@ public class FileService {
         if (bytes.length > MAX_EDITABLE_TEXT_BYTES) {
             throw new IOException("初始文件内容超过 5 MB 上限");
         }
-        long existingSize = (Files.exists(dest) && Files.isRegularFile(dest)) ? Files.size(dest) : 0L;
-        long netDelta = Math.max(0L, (long) bytes.length - existingSize);
-        if (netDelta > 0) {
-            enforceQuota(user, netDelta);
-        }
+        synchronized (getUserLock(user.getId())) {
+            if (Files.exists(dest) && "rename".equals(mode)) {
+                String baseName = FilenameUtils.getBaseName(cleanName);
+                String ext = FilenameUtils.getExtension(cleanName);
+                String extWithDot = ext.isEmpty() ? "" : "." + ext;
+                int count = 1;
+                while (Files.exists(dest)) {
+                    finalName = baseName + " (" + count++ + ")" + extWithDot;
+                    dest = dir.resolve(finalName).normalize();
+                }
+            }
+            long existingSize = (Files.exists(dest) && Files.isRegularFile(dest)) ? Files.size(dest) : 0L;
+            long netDelta = Math.max(0L, (long) bytes.length - existingSize);
+            if (netDelta > 0) {
+                enforceQuota(user, netDelta);
+            }
 
-        Files.write(dest, bytes);
-        ensureParentDirectoriesMetadata(user, parent);
-        updateSingleFileMetadata(user, parent, dest.toFile());
+            Files.write(dest, bytes);
+            ensureParentDirectoriesMetadata(user, parent);
+            updateSingleFileMetadata(user, parent, dest.toFile());
+        }
 
         String relPath = childPath(parent, finalName);
         java.util.Map<String, Object> res = new java.util.HashMap<>();
@@ -689,15 +797,17 @@ public class FileService {
                     .map(Path::toFile)
                     .forEach(File::delete);
             }
+            String pattern = childLikePattern(path);
             metaMapper.deleteByPath(user.getId(), path);
-            metaMapper.deleteByPathPattern(user.getId(), path + "/%");
-            favoriteMapper.deleteTree(user.getId(), path, path + "/%");
-            shareMapper.deleteTree(user.getId(), path, path + "/%");
+            metaMapper.deleteByPathPattern(user.getId(), pattern);
+            favoriteMapper.deleteTree(user.getId(), path, pattern);
+            shareMapper.deleteTree(user.getId(), path, pattern);
         } else {
             Files.delete(target);
+            String pattern = childLikePattern(path);
             metaMapper.deleteByPath(user.getId(), path);
-            favoriteMapper.deleteTree(user.getId(), path, path + "/%");
-            shareMapper.deleteTree(user.getId(), path, path + "/%");
+            favoriteMapper.deleteTree(user.getId(), path, pattern);
+            shareMapper.deleteTree(user.getId(), path, pattern);
         }
     }
 
@@ -718,7 +828,7 @@ public class FileService {
         String newPath = (parent.isEmpty()) ? newName : parent + "/" + newName;
 
         if (Files.isDirectory(dest)) {
-             metaMapper.renameFolderChildren(user.getId(), path, newPath, path + "/%");
+             metaMapper.renameFolderChildren(user.getId(), path, newPath, childLikePattern(path));
              FileMetadata m = metaMapper.findByUserIdAndPath(user.getId(), path).orElse(null);
              if (m != null) {
                  m.setName(newName);
@@ -759,7 +869,7 @@ public class FileService {
         if (Files.exists(dest)) throw new IOException(MOVE_EXISTS);
         Files.move(source, dest);
         if (directory) {
-            metaMapper.renameFolderChildren(user.getId(), path, newPath, path + "/%");
+            metaMapper.renameFolderChildren(user.getId(), path, newPath, childLikePattern(path));
             FileMetadata folder = metaMapper.findByUserIdAndPath(user.getId(), path).orElse(null);
             if (folder != null) {
                 folder.setName(name);
@@ -799,60 +909,62 @@ public class FileService {
             throw new IOException(MOVE_INTO_SELF);
         }
 
-        long copyBytes = directory ? usedBytes(source) : Files.size(source);
-        enforceQuota(user, copyBytes);
+        synchronized (getUserLock(user.getId())) {
+            long copyBytes = directory ? usedBytes(source) : Files.size(source);
+            enforceQuota(user, copyBytes);
 
-        String originalName = source.getFileName().toString();
-        String finalName = originalName;
-        String newPath = childPath(destDir, finalName);
-        Path dest = base.resolve(newPath).normalize();
+            String originalName = source.getFileName().toString();
+            String finalName = originalName;
+            String newPath = childPath(destDir, finalName);
+            Path dest = base.resolve(newPath).normalize();
 
-        if (Files.exists(dest)) {
+            if (Files.exists(dest)) {
+                if (directory) {
+                    int count = 1;
+                    while (Files.exists(dest)) {
+                        finalName = originalName + " (" + count++ + ")";
+                        newPath = childPath(destDir, finalName);
+                        dest = base.resolve(newPath).normalize();
+                    }
+                } else {
+                    String baseName = FilenameUtils.getBaseName(originalName);
+                    String ext = FilenameUtils.getExtension(originalName);
+                    String extWithDot = ext.isEmpty() ? "" : "." + ext;
+                    int count = 1;
+                    while (Files.exists(dest)) {
+                        finalName = baseName + " (" + count++ + ")" + extWithDot;
+                        newPath = childPath(destDir, finalName);
+                        dest = base.resolve(newPath).normalize();
+                    }
+                }
+            }
+
             if (directory) {
-                int count = 1;
-                while (Files.exists(dest)) {
-                    finalName = originalName + " (" + count++ + ")";
-                    newPath = childPath(destDir, finalName);
-                    dest = base.resolve(newPath).normalize();
+                final Path srcRoot = source;
+                final Path dstRoot = dest;
+                try (java.util.stream.Stream<Path> stream = Files.walk(srcRoot)) {
+                    java.util.List<Path> all = stream.collect(Collectors.toList());
+                    for (Path p : all) {
+                        Path rel = srcRoot.relativize(p);
+                        Path target = dstRoot.resolve(rel).normalize();
+                        if (Files.isDirectory(p)) {
+                            Files.createDirectories(target);
+                        } else {
+                            Files.createDirectories(target.getParent());
+                            Files.copy(p, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        }
+                        String targetRel = base.relativize(target).toString().replace('\\', '/');
+                        String targetParent = targetRel.contains("/") ? targetRel.substring(0, targetRel.lastIndexOf('/')) : "";
+                        updateSingleFileMetadata(user, targetParent, target.toFile());
+                    }
                 }
             } else {
-                String baseName = FilenameUtils.getBaseName(originalName);
-                String ext = FilenameUtils.getExtension(originalName);
-                String extWithDot = ext.isEmpty() ? "" : "." + ext;
-                int count = 1;
-                while (Files.exists(dest)) {
-                    finalName = baseName + " (" + count++ + ")" + extWithDot;
-                    newPath = childPath(destDir, finalName);
-                    dest = base.resolve(newPath).normalize();
-                }
+                Files.copy(source, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                ensureParentDirectoriesMetadata(user, destDir);
+                updateSingleFileMetadata(user, destDir, dest.toFile());
             }
+            return newPath;
         }
-
-        if (directory) {
-            final Path srcRoot = source;
-            final Path dstRoot = dest;
-            try (java.util.stream.Stream<Path> stream = Files.walk(srcRoot)) {
-                java.util.List<Path> all = stream.collect(Collectors.toList());
-                for (Path p : all) {
-                    Path rel = srcRoot.relativize(p);
-                    Path target = dstRoot.resolve(rel).normalize();
-                    if (Files.isDirectory(p)) {
-                        Files.createDirectories(target);
-                    } else {
-                        Files.createDirectories(target.getParent());
-                        Files.copy(p, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    String targetRel = base.relativize(target).toString().replace('\\', '/');
-                    String targetParent = targetRel.contains("/") ? targetRel.substring(0, targetRel.lastIndexOf('/')) : "";
-                    updateSingleFileMetadata(user, targetParent, target.toFile());
-                }
-            }
-        } else {
-            Files.copy(source, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            ensureParentDirectoriesMetadata(user, destDir);
-            updateSingleFileMetadata(user, destDir, dest.toFile());
-        }
-        return newPath;
     }
 
     /**
@@ -992,9 +1104,16 @@ public class FileService {
     }
 
     private void retargetReferences(long userId, String oldPath, String newPath) {
-        String pattern = oldPath + "/%";
+        String pattern = childLikePattern(oldPath);
         favoriteMapper.retarget(userId, oldPath, newPath, pattern);
         shareMapper.retarget(userId, oldPath, newPath, pattern);
+    }
+
+    private static String childLikePattern(String path) {
+        if (path == null) {
+            return "/%";
+        }
+        return path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%";
     }
     
     public void createFolder(User user, String path) throws IOException {
@@ -1081,14 +1200,72 @@ public class FileService {
      * 0 与负数表示不限额（管理员默认配额为 0）。
      */
     private void enforceQuota(User user, long incomingBytes) throws IOException {
+        enforceQuota(user, incomingBytes, null);
+    }
+
+    private void enforceQuota(User user, long incomingBytes, String excludeUploadId) throws IOException {
         long quota = user.getStorageQuota();
         if (quota <= 0) {
             return;
         }
-        long used = usedBytes(getUserRoot(user));
+        long used = usedBytes(getUserRoot(user)) + getReservedBytes(user, excludeUploadId);
         if (used > quota || incomingBytes > quota - used) {
             throw new IOException(QUOTA_EXCEEDED);
         }
+    }
+
+    private void ensureReservationsLoaded(User user) {
+        if (!hydratedReservationUsers.add(user.getId())) {
+            return;
+        }
+        Path chunksBase = getUserRoot(user).resolve(".chunks");
+        if (!Files.exists(chunksBase) || !Files.isDirectory(chunksBase)) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L;
+        ConcurrentHashMap<String, Long> map = reservedUploads.computeIfAbsent(user.getId(), k -> new ConcurrentHashMap<>());
+        try (java.util.stream.Stream<Path> dirs = Files.list(chunksBase)) {
+            dirs.filter(Files::isDirectory).forEach(uploadDir -> {
+                try {
+                    if (Files.getLastModifiedTime(uploadDir).toMillis() < cutoff) {
+                        return;
+                    }
+                    Path metaFile = uploadDir.resolve("meta.json");
+                    if (!Files.exists(metaFile)) {
+                        return;
+                    }
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> meta = objectMapper.readValue(metaFile.toFile(), Map.class);
+                    Object val = meta.containsKey("reservedBytes") ? meta.get("reservedBytes") : meta.get("fileSize");
+                    if (val != null) {
+                        long reserved = Math.max(0L, Long.parseLong(String.valueOf(val)));
+                        map.putIfAbsent(uploadDir.getFileName().toString(), reserved);
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (IOException ignored) {
+        }
+    }
+
+    private long getReservedBytes(User user, String excludeUploadId) {
+        ensureReservationsLoaded(user);
+        ConcurrentHashMap<String, Long> map = reservedUploads.get(user.getId());
+        if (map == null || map.isEmpty()) {
+            return 0L;
+        }
+        long sum = 0L;
+        for (Map.Entry<String, Long> entry : map.entrySet()) {
+            if (excludeUploadId != null && excludeUploadId.equals(entry.getKey())) {
+                continue;
+            }
+            long v = entry.getValue() == null ? 0L : Math.max(0L, entry.getValue());
+            if (Long.MAX_VALUE - sum < v) {
+                return Long.MAX_VALUE;
+            }
+            sum += v;
+        }
+        return sum;
     }
 
     private long usedBytes(Path dir) throws IOException {

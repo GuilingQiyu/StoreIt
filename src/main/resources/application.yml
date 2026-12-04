@@ -1,5 +1,6 @@
 server:
   port: 59898
+  forward-headers-strategy: native
   servlet:
     session:
       timeout: 30d

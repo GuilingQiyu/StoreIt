@@ -282,8 +282,8 @@ function ChangePasswordModal() {
         {user?.mustChangePassword && (
           <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs">
             {t(
-              "系统检测到您的账号处于待修改初始口令状态，请设置新的个人登录口令。",
-              "Your account requires an initial password change. Please set a new personal password."
+              "温馨提示：您的账号当前处于提醒修改初始口令状态，建议设置新的个人登录口令（也可稍后在右上角菜单修改）。",
+              "Reminder: Your account has an initial-password reminder. We recommend setting a new personal password (you can also close this and change it later)."
             )}
           </div>
         )}

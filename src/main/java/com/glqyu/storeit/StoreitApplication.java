@@ -43,13 +43,6 @@ public class StoreitApplication {
 		return new ApplicationRunner() {
 			@Override
 			public void run(ApplicationArguments args) throws Exception {
-				if (props.isBuiltInDefaultAdmin()) {
-					log.warn("仍在使用内置默认管理员口令 {} / {}。请在 config/admin.yml 中修改后再暴露到公网。",
-							AppProperties.BUILTIN_ADMIN_USERNAME, AppProperties.BUILTIN_ADMIN_PASSWORD);
-					if (props.isRequireCustomAdmin()) {
-						throw new IllegalStateException("app.require-custom-admin=true，但默认管理员仍是内置口令");
-					}
-				}
 				// 1) Generate external config templates on first run (won't affect current process config)
 				try {
 					Path cfgDir = Paths.get("config");
@@ -60,9 +53,21 @@ public class StoreitApplication {
 					log.warn("Failed to prepare external config templates: {}", e.toString());
 				}
 
-				// ensure default admin exists
 				User existing = userMapper.findByUsername(props.getDefaultAdmin().getUsername()).orElse(null);
-				if (existing == null) {
+				if (existing != null && (existing.getRole() == null || existing.getRole().isBlank())) {
+					userMapper.updateRole(existing.getUsername(), "ADMIN");
+					existing.setRole("ADMIN");
+				}
+				boolean hasAdminInDb = userMapper.countAdmins() > 0 || existing != null;
+
+				if (!hasAdminInDb) {
+					if (props.isBuiltInDefaultAdmin()) {
+						log.warn("仍在使用内置默认管理员口令 {} / {}。请在 config/admin.yml 中修改后再暴露到公网。",
+								AppProperties.BUILTIN_ADMIN_USERNAME, AppProperties.BUILTIN_ADMIN_PASSWORD);
+						if (props.isRequireCustomAdmin()) {
+							throw new IllegalStateException("app.require-custom-admin=true，但默认管理员仍是内置口令");
+						}
+					}
 					User u = new User();
 					u.setUsername(props.getDefaultAdmin().getUsername());
 					u.setPasswordHash(BCrypt.hashpw(props.getDefaultAdmin().getPassword(), BCrypt.gensalt()));
@@ -71,15 +76,15 @@ public class StoreitApplication {
 					u.setStorageQuota(0L); // 0 = 不限额
 					userMapper.insert(u);
 				} else {
-					// if config password has changed, update hash to keep in sync
-					String cfgPass = props.getDefaultAdmin().getPassword();
-					if (!BCrypt.checkpw(cfgPass, existing.getPasswordHash())) {
-						existing.setPasswordHash(BCrypt.hashpw(cfgPass, BCrypt.gensalt()));
-						userMapper.updatePassword(existing);
-					}
-					// backfill ADMIN role for pre-existing default admin (created before role support)
-					if (existing.getRole() == null || existing.getRole().isBlank()) {
-						userMapper.updateRole(existing.getUsername(), "ADMIN");
+					// SQLite 中已存在管理员数据时，忽略 admin.yml 中的密码配置，保留数据库中的真实密码哈希
+					User builtinAdmin = userMapper.findByUsername(AppProperties.BUILTIN_ADMIN_USERNAME).orElse(null);
+					if (builtinAdmin != null
+							&& BCrypt.checkpw(AppProperties.BUILTIN_ADMIN_PASSWORD, builtinAdmin.getPasswordHash())) {
+						log.warn("检测到数据库中管理员 {} 仍在使用内置默认口令 {}，请在 Web 端或管理员控制台及时修改。",
+								AppProperties.BUILTIN_ADMIN_USERNAME, AppProperties.BUILTIN_ADMIN_PASSWORD);
+						if (props.isRequireCustomAdmin()) {
+							throw new IllegalStateException("app.require-custom-admin=true，但数据库中默认管理员仍是内置口令");
+						}
 					}
 				}
 				// cleanup expired sessions

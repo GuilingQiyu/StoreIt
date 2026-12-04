@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -28,11 +29,18 @@ public class LoginThrottle {
         }
         synchronized (attempts) {
             evict(attempts, nowEpochSeconds);
+            if (attempts.isEmpty()) {
+                failures.remove(key, attempts);
+                return false;
+            }
             return attempts.size() >= maxFailures;
         }
     }
 
     public void recordFailure(String key, long nowEpochSeconds) {
+        if (failures.size() > 4096) {
+            purgeExpired(nowEpochSeconds);
+        }
         Deque<Long> attempts = failures.computeIfAbsent(key, ignored -> new ArrayDeque<>());
         synchronized (attempts) {
             evict(attempts, nowEpochSeconds);
@@ -42,6 +50,18 @@ public class LoginThrottle {
 
     public void clear(String key) {
         failures.remove(key);
+    }
+
+    public void purgeExpired(long nowEpochSeconds) {
+        for (Map.Entry<String, Deque<Long>> entry : failures.entrySet()) {
+            Deque<Long> attempts = entry.getValue();
+            synchronized (attempts) {
+                evict(attempts, nowEpochSeconds);
+                if (attempts.isEmpty()) {
+                    failures.remove(entry.getKey(), attempts);
+                }
+            }
+        }
     }
 
     private void evict(Deque<Long> attempts, long nowEpochSeconds) {

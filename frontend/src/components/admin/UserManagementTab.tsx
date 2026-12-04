@@ -551,8 +551,8 @@ export function UserManagementTab() {
             />
             <label htmlFor="new-must-change" className="cursor-pointer select-none">
               {t(
-                "要求该用户首次登录后立即修改初始口令",
-                "Require this user to change their initial password upon first login"
+                "该用户登录后弹窗提醒修改初始口令",
+                "Remind this user to change their initial password upon login"
               )}
             </label>
           </div>
@@ -658,7 +658,7 @@ function UserRow({
         </div>
         {user.mustChangePassword && (
           <span className="text-[10px] text-amber-600 font-normal block">
-            {t("待改初始密码", "Must change password")}
+            {t("提醒改密", "Change reminder")}
           </span>
         )}
       </td>
@@ -739,7 +739,7 @@ function UserRow({
               onChange={(e) => setMustChange(e.target.checked)}
               className="rounded border-input"
             />
-            {t("需改密", "Force change")}
+            {t("提醒改密", "Remind")}
           </label>
           <Button
             size="sm"

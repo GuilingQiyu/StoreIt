@@ -3,6 +3,7 @@ package com.glqyu.storeit.web;
 import com.glqyu.storeit.dto.ApiResponse;
 import com.glqyu.storeit.dto.LoginRequest;
 import com.glqyu.storeit.mapper.InviteCodeMapper;
+import com.glqyu.storeit.mapper.SessionMapper;
 import com.glqyu.storeit.mapper.UserMapper;
 import com.glqyu.storeit.model.InviteCode;
 import com.glqyu.storeit.model.User;
@@ -10,6 +11,7 @@ import com.glqyu.storeit.service.AdminUserService;
 import com.glqyu.storeit.service.AuthService;
 import com.glqyu.storeit.service.LoginThrottle;
 import com.glqyu.storeit.service.Usernames;
+import com.glqyu.storeit.util.ClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -33,17 +35,20 @@ public class AuthController {
     private final LoginThrottle loginThrottle;
     private final UserMapper userMapper;
     private final InviteCodeMapper inviteCodeMapper;
+    private final SessionMapper sessionMapper;
 
     public AuthController(AuthService authService,
                           AdminUserService adminUserService,
                           LoginThrottle loginThrottle,
                           UserMapper userMapper,
-                          InviteCodeMapper inviteCodeMapper) {
+                          InviteCodeMapper inviteCodeMapper,
+                          SessionMapper sessionMapper) {
         this.authService = authService;
         this.adminUserService = adminUserService;
         this.loginThrottle = loginThrottle;
         this.userMapper = userMapper;
         this.inviteCodeMapper = inviteCodeMapper;
+        this.sessionMapper = sessionMapper;
     }
 
     @PostMapping("/login")
@@ -127,13 +132,8 @@ public class AuthController {
             return ResponseEntity.badRequest().body(ApiResponse.fail("该邀请码已过期或已达使用次数上限"));
         }
 
-        if (inviteCodeMapper.consumeInvite(invite.getId(), now) <= 0) {
-            return ResponseEntity.badRequest().body(ApiResponse.fail("该邀请码已失效"));
-        }
-
         try {
-            long quota = invite.getDefaultQuota() == null ? 0L : Math.max(0L, invite.getDefaultQuota());
-            User created = adminUserService.create(username, password, quota, false);
+            User created = adminUserService.registerWithInvite(username, password, invite.getId(), invite.getDefaultQuota(), now);
             loginThrottle.clear(throttleKey);
             authService.createSession(created.getUsername(), response);
             return ResponseEntity.ok(ApiResponse.ok("注册成功，欢迎使用储之 StoreIt！", Map.of(
@@ -141,7 +141,7 @@ public class AuthController {
                     "role", created.getRole(),
                     "storageQuota", created.getStorageQuota()
             )));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalStateException | IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(ApiResponse.fail(e.getMessage()));
         } catch (Exception e) {
             return ResponseEntity.internalServerError().body(ApiResponse.fail("注册失败，请稍后重试"));
@@ -149,7 +149,7 @@ public class AuthController {
     }
 
     private static String clientKey(HttpServletRequest request, String username) {
-        String ip = request.getRemoteAddr() == null ? "" : request.getRemoteAddr();
+        String ip = ClientIpResolver.resolve(request);
         return ip + "\n" + username;
     }
 
@@ -199,6 +199,12 @@ public class AuthController {
         user.setPasswordHash(BCrypt.hashpw(newPassword, BCrypt.gensalt()));
         user.setMustChangePassword(false);
         userMapper.updatePassword(user);
+        String currentSid = authService.readSessionId(request);
+        if (currentSid != null && !currentSid.isBlank()) {
+            sessionMapper.deleteByUsernameExcept(user.getUsername(), currentSid);
+        } else {
+            sessionMapper.deleteByUsername(user.getUsername());
+        }
         return ResponseEntity.ok(ApiResponse.ok("口令修改成功"));
     }
 }

@@ -3,6 +3,8 @@ package com.glqyu.storeit.web;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,7 +32,9 @@ import com.glqyu.storeit.model.FileShare;
 import com.glqyu.storeit.model.User;
 import com.glqyu.storeit.service.AuthService;
 import com.glqyu.storeit.service.FileService;
+import com.glqyu.storeit.service.SharePasswordThrottle;
 import com.glqyu.storeit.service.ShareService;
+import com.glqyu.storeit.util.ClientIpResolver;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -44,11 +48,16 @@ public class FileController {
     private final FileService fileService;
     private final ShareService shareService;
     private final AuthService authService;
+    private final SharePasswordThrottle sharePasswordThrottle;
 
-    public FileController(FileService fileService, ShareService shareService, AuthService authService) {
+    public FileController(FileService fileService,
+                          ShareService shareService,
+                          AuthService authService,
+                          SharePasswordThrottle sharePasswordThrottle) {
         this.fileService = fileService;
         this.shareService = shareService;
         this.authService = authService;
+        this.sharePasswordThrottle = sharePasswordThrottle;
     }
 
     private User getCurrentUser(HttpServletRequest request) {
@@ -62,6 +71,8 @@ public class FileController {
             User user = getCurrentUser(request);
             FileListResponse res = fileService.list(user, path == null ? "" : path);
             return ResponseEntity.ok(res);
+        } catch (NoSuchFileException e) {
+            return ResponseEntity.status(404).body(Map.of("error", "目录不存在"));
         } catch (Exception e) {
             log.warn("List files failed for path '{}': {}", path, e.toString());
             return ResponseEntity.badRequest().body(Map.of("error", "无法读取目录"));
@@ -115,27 +126,35 @@ public class FileController {
 
     @PostMapping("/api/upload/init")
     public ResponseEntity<?> initUpload(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        User user = null;
+        String uploadId = null;
         try {
-            User user = getCurrentUser(request);
+            user = getCurrentUser(request);
             String fileName = payload.get("fileName") != null ? String.valueOf(payload.get("fileName")) : "";
             long fileSize = Long.parseLong(String.valueOf(payload.get("fileSize")));
             String directory = payload.get("directory") != null ? String.valueOf(payload.get("directory")) : "";
             String conflictStrategy = payload.get("conflictStrategy") != null
                     ? String.valueOf(payload.get("conflictStrategy")) : "rename";
 
-            fileService.validateUploadInit(user, directory, fileName, fileSize, conflictStrategy);
-
-            String uploadId = java.util.UUID.randomUUID().toString();
             long chunkSize = 5L * 1024 * 1024;
-            int totalChunks = Math.max(1, (int) Math.ceil((double) fileSize / chunkSize));
+            long rawTotalChunks = fileSize == 0 ? 1L : (long) Math.ceil((double) fileSize / chunkSize);
+            if (rawTotalChunks <= 0 || rawTotalChunks > 100_000L) {
+                return ResponseEntity.badRequest().body(Map.of("error", "文件分片数量超出限制"));
+            }
+            int totalChunks = (int) rawTotalChunks;
+
+            uploadId = java.util.UUID.randomUUID().toString();
+            long reservedBytes = fileService.reserveChunkedUpload(user, uploadId, directory, fileName, fileSize, conflictStrategy);
 
             java.nio.file.Path userChunksDir = resolveChunksDir(user, uploadId);
             java.nio.file.Files.createDirectories(userChunksDir);
 
             Map<String, Object> meta = new java.util.HashMap<>();
             meta.put("uploadId", uploadId);
+            meta.put("userId", user.getId());
             meta.put("fileName", fileName);
             meta.put("fileSize", fileSize);
+            meta.put("reservedBytes", reservedBytes);
             meta.put("directory", directory);
             meta.put("conflictStrategy", conflictStrategy);
             meta.put("chunkSize", chunkSize);
@@ -146,6 +165,9 @@ public class FileController {
 
             return ResponseEntity.ok(Map.of("uploadId", uploadId, "chunkSize", chunkSize, "totalChunks", totalChunks));
         } catch (IOException e) {
+            if (user != null && uploadId != null) {
+                fileService.releaseChunkedUpload(user.getId(), uploadId);
+            }
             if (FileService.QUOTA_EXCEEDED.equals(e.getMessage())) {
                 return ResponseEntity.badRequest().body(Map.of("error", FileService.QUOTA_EXCEEDED));
             }
@@ -155,6 +177,9 @@ public class FileController {
             log.warn("Init upload failed: {}", e.toString());
             return ResponseEntity.internalServerError().body(Map.of("error", "初始化上传失败"));
         } catch (Exception e) {
+            if (user != null && uploadId != null) {
+                fileService.releaseChunkedUpload(user.getId(), uploadId);
+            }
             log.warn("Init upload failed: {}", e.toString());
             return ResponseEntity.badRequest().body(Map.of("error", "初始化上传失败"));
         }
@@ -171,9 +196,30 @@ public class FileController {
                 return ResponseEntity.badRequest().body(Map.of("error", "无效的分片索引"));
             }
             java.nio.file.Path userChunksDir = resolveChunksDir(user, uploadId);
-            if (!java.nio.file.Files.exists(userChunksDir.resolve("meta.json"))) {
+            java.nio.file.Path metaFile = userChunksDir.resolve("meta.json");
+            if (!java.nio.file.Files.exists(metaFile)) {
                 return ResponseEntity.badRequest().body(Map.of("error", "上传会话无效"));
             }
+            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> meta = mapper.readValue(metaFile.toFile(), Map.class);
+            int totalChunks = ((Number) meta.get("totalChunks")).intValue();
+            long chunkSize = ((Number) meta.get("chunkSize")).longValue();
+            long fileSize = ((Number) meta.get("fileSize")).longValue();
+
+            if (chunkIndex >= totalChunks) {
+                return ResponseEntity.badRequest().body(Map.of("error", "无效的分片索引"));
+            }
+            long expectedMax = (fileSize == 0L)
+                    ? 0L
+                    : (chunkIndex == totalChunks - 1
+                        ? (fileSize - (long) chunkIndex * chunkSize)
+                        : chunkSize);
+            long actualSize = chunk.getSize();
+            if (actualSize < 0 || actualSize > expectedMax || (fileSize > 0 && actualSize == 0)) {
+                return ResponseEntity.badRequest().body(Map.of("error", "分片大小超出限制"));
+            }
+
             chunk.transferTo(userChunksDir.resolve(chunkIndex + ".part"));
             return ResponseEntity.ok(Map.of("success", true, "chunkIndex", chunkIndex));
         } catch (IllegalArgumentException e) {
@@ -196,16 +242,17 @@ public class FileController {
             }
 
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            @SuppressWarnings("unchecked")
             Map<String, Object> meta = mapper.readValue(userChunksDir.resolve("meta.json").toFile(), Map.class);
 
             String fileName = (String) meta.get("fileName");
             String directory = (String) meta.get("directory");
             String conflictStrategy = meta.get("conflictStrategy") != null
                     ? String.valueOf(meta.get("conflictStrategy")) : "rename";
-            int totalChunks = (Integer) meta.get("totalChunks");
+            int totalChunks = ((Number) meta.get("totalChunks")).intValue();
             long fileSize = Long.parseLong(meta.get("fileSize").toString());
 
-            String saved = fileService.saveChunkedFile(user, directory, fileName, userChunksDir, totalChunks, fileSize, conflictStrategy);
+            String saved = fileService.saveChunkedFile(user, uploadId, directory, fileName, userChunksDir, totalChunks, fileSize, conflictStrategy);
 
             return ResponseEntity.ok(Map.of(
                     "success", true,
@@ -217,6 +264,9 @@ public class FileController {
         } catch (IOException e) {
             if (FileService.QUOTA_EXCEEDED.equals(e.getMessage())) {
                 return ResponseEntity.badRequest().body(Map.of("error", FileService.QUOTA_EXCEEDED));
+            }
+            if ("分片大小校验失败".equals(e.getMessage())) {
+                return ResponseEntity.badRequest().body(Map.of("error", "分片大小校验失败"));
             }
             log.warn("Complete upload failed: {}", e.toString());
             return ResponseEntity.internalServerError().body(Map.of("error", "合并文件失败"));
@@ -265,6 +315,7 @@ public class FileController {
         try {
             User user = getCurrentUser(request);
             java.nio.file.Path userChunksDir = resolveChunksDir(user, uploadId);
+            fileService.releaseChunkedUpload(user.getId(), uploadId);
             if (java.nio.file.Files.exists(userChunksDir)) {
                 org.springframework.util.FileSystemUtils.deleteRecursively(userChunksDir);
             }
@@ -284,6 +335,7 @@ public class FileController {
             String rel = decodeStoragePath(request, "/storage/");
             Resource r = fileService.getResource(user, rel);
             return ResponseEntity.ok()
+                    .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                     .header(HttpHeaders.CONTENT_DISPOSITION, attachment(r.getFilename()))
                     .contentType(MediaType.APPLICATION_OCTET_STREAM)
                     .body(r);
@@ -702,11 +754,23 @@ public class FileController {
             @PathVariable String token,
             @RequestParam(value = "password", required = false) String queryPwd,
             @RequestHeader(value = "X-StoreIt-Share-Password", required = false) String headerPwd) {
-        Optional<FileShare> s = shareService.validateToken(token);
+        String clientIp = ClientIpResolver.resolve(request);
+        boolean hasRange = request.getHeader(HttpHeaders.RANGE) != null
+                && !request.getHeader(HttpHeaders.RANGE).isBlank();
+        Optional<FileShare> s = shareService.findValidShareForRequest(token, clientIp, hasRange);
         if (s.isEmpty()) return shareErrorResponse(request, "分享链接无效或已过期");
         FileShare share = s.get();
         String providedPwd = queryPwd != null ? queryPwd : headerPwd;
+        boolean hasPassword = share.getAccessPassword() != null && !share.getAccessPassword().isBlank();
+        String throttleKey = SharePasswordThrottle.key(request, token);
+        long now = Instant.now().getEpochSecond();
+        if (hasPassword && sharePasswordThrottle.isBlocked(throttleKey, now)) {
+            return shareRateLimitResponse(request);
+        }
         if (!shareService.checkPassword(share, providedPwd)) {
+            if (hasPassword && providedPwd != null && !providedPwd.trim().isEmpty()) {
+                sharePasswordThrottle.recordFailure(throttleKey, now);
+            }
             String accept = request.getHeader(HttpHeaders.ACCEPT);
             if (accept != null && accept.contains("text/html") && !accept.contains("application/json")) {
                 String html = "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\">"
@@ -726,6 +790,9 @@ public class FileController {
             }
             return ResponseEntity.status(403).body(Map.of("error", "需要输入正确的访问提取码", "passwordRequired", true));
         }
+        if (hasPassword) {
+            sharePasswordThrottle.clear(throttleKey);
+        }
 
         User owner;
         Resource resource;
@@ -744,13 +811,16 @@ public class FileController {
                 : resource.getFilename();
         // 对 HEAD 请求或社交软件链接预览爬虫（Link Preview Bot）仅返回头部，不扣减下载次数
         if ("HEAD".equalsIgnoreCase(request.getMethod()) || isLinkPreviewBot(request)) {
-            return ResponseEntity.ok()
+            ResponseEntity.BodyBuilder hb = ResponseEntity.ok()
                     .header(HttpHeaders.CONTENT_DISPOSITION, attachment(downloadName))
-                    .contentType(share.isDirectory() ? MediaType.parseMediaType("application/zip") : MediaType.APPLICATION_OCTET_STREAM)
-                    .build();
+                    .contentType(share.isDirectory() ? MediaType.parseMediaType("application/zip") : MediaType.APPLICATION_OCTET_STREAM);
+            if (!share.isDirectory()) {
+                hb.header(HttpHeaders.ACCEPT_RANGES, "bytes");
+            }
+            return hb.build();
         }
-        // 文件确认可读后再原子扣减，避免文件已删除仍消耗次数
-        if (!shareService.consumeDownload(share.getId())) {
+        // 文件确认可读后再原子扣减（单文件 Range 分片续传在租约期内不重复扣减下载次数）
+        if (!shareService.acquireDownload(share, clientIp, hasRange)) {
             return shareErrorResponse(request, "分享链接无效或已过期");
         }
         if (share.isDirectory()) {
@@ -769,9 +839,31 @@ public class FileController {
             }
         }
         return ResponseEntity.ok()
+                .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                 .header(HttpHeaders.CONTENT_DISPOSITION, attachment(resource.getFilename()))
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .body(resource);
+    }
+
+    private ResponseEntity<?> shareRateLimitResponse(HttpServletRequest request) {
+        String accept = request.getHeader(HttpHeaders.ACCEPT);
+        if (accept != null && accept.contains("text/html") && !accept.contains("application/json")) {
+            String html = "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\">"
+                    + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
+                    + "<title>请求过于频繁 - 储之 StoreIt</title>"
+                    + "<style>*{margin:0;padding:0;box-sizing:border-box}body{min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif;background:linear-gradient(135deg,#f2e9e4 0%,#e9dfe1 50%,#c9ada7 100%);color:#22223b}.card{text-align:center;background:rgba(255,255,255,0.94);border:1px solid rgba(255,255,255,0.6);border-radius:24px;padding:44px 36px;max-width:420px;width:90%;box-shadow:0 20px 50px -20px rgba(34,34,59,0.2)}.code{font-size:48px;font-weight:800;color:#b91c1c;line-height:1}h1{font-size:18px;margin:14px 0 8px}p{font-size:13px;color:#64748b}</style>"
+                    + "</head><body><div class=\"card\"><div class=\"code\">429</div>"
+                    + "<h1>" + SharePasswordThrottle.TOO_MANY_ATTEMPTS + "</h1>"
+                    + "<p>为了保护分享内容安全，同一 IP 连续输错 3 次提取码后需等待 30 分钟后重试。</p>"
+                    + "</div></body></html>";
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .contentType(MediaType.parseMediaType("text/html; charset=UTF-8"))
+                    .body(html);
+        }
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(Map.of(
+                "error", SharePasswordThrottle.TOO_MANY_ATTEMPTS,
+                "passwordRequired", false
+        ));
     }
 
     private boolean isLinkPreviewBot(HttpServletRequest request) {

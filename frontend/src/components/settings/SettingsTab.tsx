@@ -599,7 +599,10 @@ export function SettingsTab() {
                   placeholder={t("留空保持原口令不变", "Leave blank to keep existing password")}
                 />
                 <span className="text-[11px] text-muted-foreground mt-0.5 block">
-                  {t("若留空则不会改动 admin.yml 中的已有口令", "Leaving blank preserves the current password in admin.yml")}
+                  {t(
+                    "仅在数据库尚无管理员时用于首次初始化；若 SQLite 中已存在管理员数据，启动时将忽略 admin.yml 中的口令（留空则不改动 admin.yml）",
+                    "Used only for initial bootstrap when no admin exists in SQLite; ignored once admin data exists in SQLite (leaving blank preserves admin.yml)"
+                  )}
                 </span>
               </div>
             </div>

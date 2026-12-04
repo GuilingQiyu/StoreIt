@@ -19,20 +19,32 @@ public class CleanupTask {
     private final SessionMapper sessionMapper;
     private final ShareService shareService;
     private final FileService fileService;
+    private final LoginThrottle loginThrottle;
+    private final SharePasswordThrottle sharePasswordThrottle;
 
-    public CleanupTask(SessionMapper sessionMapper, ShareService shareService, FileService fileService) {
+    public CleanupTask(SessionMapper sessionMapper,
+                       ShareService shareService,
+                       FileService fileService,
+                       LoginThrottle loginThrottle,
+                       SharePasswordThrottle sharePasswordThrottle) {
         this.sessionMapper = sessionMapper;
         this.shareService = shareService;
         this.fileService = fileService;
+        this.loginThrottle = loginThrottle;
+        this.sharePasswordThrottle = sharePasswordThrottle;
     }
 
     // 每小时整点执行一次
     @Scheduled(cron = "0 0 * * * *")
     public void cleanup() {
         try {
-            int sessions = sessionMapper.deleteExpired(Instant.now().getEpochSecond());
+            long now = Instant.now().getEpochSecond();
+            int sessions = sessionMapper.deleteExpired(now);
             int shares = shareService.cleanup();
             fileService.cleanStaleChunks();
+            loginThrottle.purgeExpired(now);
+            sharePasswordThrottle.purgeExpired(now);
+            shareService.purgeExpiredRangeLeases(now);
             if (sessions > 0 || shares > 0) {
                 log.info("Cleanup done: removed {} expired sessions, {} expired/maxed shares", sessions, shares);
             }

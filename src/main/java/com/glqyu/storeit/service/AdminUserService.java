@@ -1,10 +1,13 @@
 package com.glqyu.storeit.service;
 
 import com.glqyu.storeit.config.AppProperties;
+import com.glqyu.storeit.mapper.InviteCodeMapper;
+import com.glqyu.storeit.mapper.SessionMapper;
 import com.glqyu.storeit.mapper.UserMapper;
 import com.glqyu.storeit.model.User;
 import org.springframework.security.crypto.bcrypt.BCrypt;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -19,11 +22,27 @@ public class AdminUserService {
     public static final String PASSWORD_TOO_SHORT = "口令至少 8 位";
 
     private final UserMapper userMapper;
+    private final InviteCodeMapper inviteCodeMapper;
+    private final SessionMapper sessionMapper;
     private final AppProperties props;
 
-    public AdminUserService(UserMapper userMapper, AppProperties props) {
+    public AdminUserService(UserMapper userMapper,
+                            InviteCodeMapper inviteCodeMapper,
+                            SessionMapper sessionMapper,
+                            AppProperties props) {
         this.userMapper = userMapper;
+        this.inviteCodeMapper = inviteCodeMapper;
+        this.sessionMapper = sessionMapper;
         this.props = props;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public User registerWithInvite(String username, String rawPassword, long inviteId, Long defaultQuota, long now) throws IOException {
+        if (inviteCodeMapper.consumeInvite(inviteId, now) <= 0) {
+            throw new IllegalStateException("该邀请码已失效");
+        }
+        long quota = defaultQuota == null ? 0L : Math.max(0L, defaultQuota);
+        return create(username, rawPassword, quota, false);
     }
 
     public List<User> list() {
@@ -80,6 +99,9 @@ public class AdminUserService {
                 throw new IllegalArgumentException("不能禁用当前登录的管理员账号");
             }
             userMapper.updateEnabled(existing.getUsername(), enabled);
+            if (!enabled) {
+                sessionMapper.deleteByUsername(existing.getUsername());
+            }
         }
         if (mustChangePassword != null) {
             userMapper.updateMustChangePassword(existing.getUsername(), mustChangePassword);
@@ -96,6 +118,7 @@ public class AdminUserService {
         existing.setPasswordHash(BCrypt.hashpw(rawPassword, BCrypt.gensalt()));
         existing.setMustChangePassword(mustChangePassword);
         userMapper.updatePassword(existing);
+        sessionMapper.deleteByUsername(existing.getUsername());
     }
 
     private static void checkPassword(String rawPassword) {

@@ -78,7 +78,7 @@ export interface SharedSpaceManifest {
   protocol: string;
   token: string;
   name: string;
-  filePath: string;
+  filePath?: string;
   isDirectory: boolean;
   permission: SharePermission;
   passwordProtected: boolean;

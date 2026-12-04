@@ -34,13 +34,13 @@ public interface FileMetadataMapper {
     @Update("UPDATE file_metadata SET path = #{path}, name = #{name}, parent_path = #{parentPath} WHERE id = #{id}")
     int updatePathInfo(FileMetadata meta);
 
-    @Update("UPDATE file_metadata SET path = #{newPath} || SUBSTR(path, LENGTH(#{oldPath}) + 1), parent_path = #{newPath} || SUBSTR(parent_path, LENGTH(#{oldPath}) + 1) WHERE user_id = #{userId} AND path LIKE #{oldPathPattern}")
+    @Update("UPDATE file_metadata SET path = #{newPath} || SUBSTR(path, LENGTH(#{oldPath}) + 1), parent_path = #{newPath} || SUBSTR(parent_path, LENGTH(#{oldPath}) + 1) WHERE user_id = #{userId} AND path LIKE #{oldPathPattern} ESCAPE '\\'")
     int renameFolderChildren(long userId, String oldPath, String newPath, String oldPathPattern);
 
     @Delete("DELETE FROM file_metadata WHERE user_id = #{userId} AND path = #{path}")
     int deleteByPath(long userId, String path);
     
-    @Delete("DELETE FROM file_metadata WHERE user_id = #{userId} AND path LIKE #{pathPattern}")
+    @Delete("DELETE FROM file_metadata WHERE user_id = #{userId} AND path LIKE #{pathPattern} ESCAPE '\\'")
     int deleteByPathPattern(long userId, String pathPattern);
 
     @Select("SELECT id, user_id as userId, path, name, is_directory as isDirectory, size, last_modified as lastModified, content_type as contentType, parent_path as parentPath FROM file_metadata WHERE user_id = #{userId} AND is_directory = 0 ORDER BY last_modified DESC, name LIMIT #{limit}")

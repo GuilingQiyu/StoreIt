@@ -9,12 +9,18 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class ShareService {
+    private static final long RANGE_LEASE_SECONDS = 2 * 3600L;
+
     private final FileShareMapper mapper;
     private final SecureRandom random = new SecureRandom();
+    private final ConcurrentHashMap<String, Long> rangeLeases = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> leaseLocks = new ConcurrentHashMap<>();
     public ShareService(FileShareMapper mapper) { this.mapper = mapper; }
 
     public String createToken(int bytes) {
@@ -81,6 +87,73 @@ public class ShareService {
         if (s.getExpiry() != null && s.getExpiry() < Instant.now().getEpochSecond()) return Optional.empty();
         if (s.getMaxDownloads() != null && s.getMaxDownloads() > 0 && s.getDownloads() >= s.getMaxDownloads()) return Optional.empty();
         return Optional.of(s);
+    }
+
+    public Optional<FileShare> findValidShareForRequest(String token, String clientIp, boolean hasRangeHeader) {
+        Optional<FileShare> opt = mapper.findByToken(token);
+        if (opt.isEmpty()) return Optional.empty();
+        FileShare s = opt.get();
+        long now = Instant.now().getEpochSecond();
+        if (s.getExpiry() != null && s.getExpiry() < now) return Optional.empty();
+        if (s.getMaxDownloads() != null && s.getMaxDownloads() > 0 && s.getDownloads() >= s.getMaxDownloads()) {
+            if (hasRangeHeader && !s.isDirectory() && hasActiveRangeLease(clientIp, s.getId(), now)) {
+                return Optional.of(s);
+            }
+            return Optional.empty();
+        }
+        return Optional.of(s);
+    }
+
+    private boolean hasActiveRangeLease(String clientIp, long shareId, long now) {
+        String key = leaseKey(clientIp, shareId);
+        Long exp = rangeLeases.get(key);
+        if (exp == null) {
+            return false;
+        }
+        if (exp < now) {
+            rangeLeases.remove(key, exp);
+            return false;
+        }
+        return true;
+    }
+
+    public boolean acquireDownload(FileShare share, String clientIp, boolean hasRangeHeader) {
+        String key = leaseKey(clientIp, share.getId());
+        Object lock = leaseLocks.computeIfAbsent(key, k -> new Object());
+        synchronized (lock) {
+            long now = Instant.now().getEpochSecond();
+            if (hasRangeHeader && !share.isDirectory()) {
+                Long exp = rangeLeases.get(key);
+                if (exp != null && exp >= now) {
+                    rangeLeases.put(key, now + RANGE_LEASE_SECONDS);
+                    return true;
+                }
+            }
+            if (!consumeDownload(share.getId())) {
+                return false;
+            }
+            if (!share.isDirectory()) {
+                if (rangeLeases.size() > 8192) {
+                    purgeExpiredRangeLeases(now);
+                }
+                rangeLeases.put(key, now + RANGE_LEASE_SECONDS);
+            }
+            return true;
+        }
+    }
+
+    public void purgeExpiredRangeLeases(long nowEpochSeconds) {
+        for (Map.Entry<String, Long> entry : rangeLeases.entrySet()) {
+            if (entry.getValue() < nowEpochSeconds) {
+                if (rangeLeases.remove(entry.getKey(), entry.getValue())) {
+                    leaseLocks.remove(entry.getKey());
+                }
+            }
+        }
+    }
+
+    private static String leaseKey(String clientIp, long shareId) {
+        return (clientIp == null ? "" : clientIp) + "\n" + shareId;
     }
 
     /**

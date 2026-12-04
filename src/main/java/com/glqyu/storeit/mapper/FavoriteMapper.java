@@ -21,9 +21,9 @@ public interface FavoriteMapper {
     @Delete("DELETE FROM favorites WHERE user_id = #{userId} AND path = #{path}")
     int deleteOne(@Param("userId") long userId, @Param("path") String path);
 
-    @Delete("DELETE FROM favorites WHERE user_id = #{userId} AND (path = #{path} OR path LIKE #{pattern})")
+    @Delete("DELETE FROM favorites WHERE user_id = #{userId} AND (path = #{path} OR path LIKE #{pattern} ESCAPE '\\')")
     int deleteTree(@Param("userId") long userId, @Param("path") String path, @Param("pattern") String pattern);
 
-    @Update("UPDATE favorites SET path = #{newPath} || SUBSTR(path, LENGTH(#{oldPath}) + 1) WHERE user_id = #{userId} AND (path = #{oldPath} OR path LIKE #{pattern})")
+    @Update("UPDATE favorites SET path = #{newPath} || SUBSTR(path, LENGTH(#{oldPath}) + 1) WHERE user_id = #{userId} AND (path = #{oldPath} OR path LIKE #{pattern} ESCAPE '\\')")
     int retarget(@Param("userId") long userId, @Param("oldPath") String oldPath, @Param("newPath") String newPath, @Param("pattern") String pattern);
 }

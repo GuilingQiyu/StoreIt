@@ -3,5 +3,5 @@ app:
   default-admin:
     # Default admin username
     username: admin
-    # Default admin password (will be hashed on startup)
-    password: your_secret_here
+    # Default admin password (used for initial setup when SQLite has no admin yet)
+    password: authorized_users
