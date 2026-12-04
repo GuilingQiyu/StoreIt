@@ -120,7 +120,14 @@ export function PreviewModal() {
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const itemRef = useRef<FileItem | null>(item);
+  itemRef.current = item;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const tRef = useRef(t);
+  tRef.current = t;
 
+  const itemPath = item?.path ?? null;
   const kind: PreviewKind | null = item ? getPreviewKind(item.name) : null;
   const isMarkdown = item ? ["md", "markdown"].includes(getFileExtension(item.name)) : false;
   const previewUrl = item ? getPreviewUrl(item.path) : "";
@@ -225,6 +232,18 @@ export function PreviewModal() {
         setTextContent(editContent);
         setLoadedModifiedTime(res.file.modifiedTime);
         setIsEditing(false);
+        useFileStore.setState((s) =>
+          s.previewFile && s.previewFile.path === item.path
+            ? {
+                previewFile: {
+                  ...s.previewFile,
+                  size: res.file.size,
+                  modifiedTime: res.file.modifiedTime,
+                },
+                previewAutoEdit: false,
+              }
+            : { previewAutoEdit: false }
+        );
         queryClient.invalidateQueries({ queryKey: ["files"] });
         queryClient.invalidateQueries({ queryKey: ["quota"] });
         const selected = useFileStore.getState().selectedFile;
@@ -260,6 +279,8 @@ export function PreviewModal() {
     [item, editContent, savingText, loadedModifiedTime, detectedCharset, queryClient, showToast, openConfirm, t]
   );
 
+  const autoEditHandledPathRef = useRef<string | null>(null);
+
   useEffect(() => {
     setPreviewFailed(false);
     setIsBinaryDetected(false);
@@ -268,13 +289,14 @@ export function PreviewModal() {
     setRotation(0);
     setMdMode("render");
     setAudioRate(1);
-    if (!item) {
+    if (!itemPath) {
+      autoEditHandledPathRef.current = null;
       setIsFullscreen(false);
       if (typeof document !== "undefined" && document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
       }
     }
-  }, [item]);
+  }, [itemPath]);
 
   useEffect(() => {
     if (!item) return;
@@ -305,16 +327,23 @@ export function PreviewModal() {
   }, [item, isEditing, hasPrev, hasNext, goPrev, goNext, performSaveEdit, toggleFullscreen]);
 
   useEffect(() => {
-    if (item && kind === "text") {
+    let cancelled = false;
+    const controller = new AbortController();
+    const currentItem = itemRef.current;
+
+    if (currentItem && itemPath && kind === "text") {
       setLoadingText(true);
       setIsTruncated(false);
       setIsBinaryDetected(false);
       setTextContent(null);
 
-      if (previewAutoEdit && (item.size || 0) <= MAX_EDITABLE_BYTES) {
+      const autoEdit = useFileStore.getState().previewAutoEdit;
+      if (autoEdit && (currentItem.size || 0) <= MAX_EDITABLE_BYTES) {
+        autoEditHandledPathRef.current = itemPath;
         api
-          .getFileContent(item.path)
+          .getFileContent(currentItem.path)
           .then((res) => {
+            if (cancelled) return;
             setTextContent(res.content);
             setEditContent(res.content);
             setDetectedCharset(res.charset || "UTF-8");
@@ -323,29 +352,44 @@ export function PreviewModal() {
             setLoadingText(false);
           })
           .catch((err) => {
-            showToast(err.message || t("无法加载可编辑文本", "Failed to load editable text"), "error");
+            if (cancelled) return;
+            showToastRef.current(
+              err.message || tRef.current("无法加载可编辑文本", "Failed to load editable text"),
+              "error"
+            );
             setIsBinaryDetected(true);
             setLoadingText(false);
           });
-        return;
+        return () => {
+          cancelled = true;
+          controller.abort();
+        };
       }
 
-      if (item.size === 0) {
+      if (currentItem.size === 0) {
         setTextContent("");
         setEditContent("");
         setDetectedCharset("UTF-8");
         setIsTruncated(false);
         setLoadingText(false);
-        return;
+        return () => {
+          cancelled = true;
+          controller.abort();
+        };
       }
 
-      fetch(previewUrl, { headers: { Range: `bytes=0-${MAX_TEXT_BYTES - 1}` } })
+      fetch(previewUrl, {
+        headers: { Range: `bytes=0-${MAX_TEXT_BYTES - 1}` },
+        cache: "no-store",
+        signal: controller.signal,
+      })
         .then(async (r) => {
           if (!r.ok) throw new Error("Failed to load text");
           const contentRange = r.headers.get("Content-Range") || "";
           const match = contentRange.match(/\/(\d+)$/);
-          const totalBytes = match ? Number(match[1]) : (item.size ?? 0);
-          const truncated = (item.size ?? 0) > MAX_TEXT_BYTES || totalBytes > MAX_TEXT_BYTES;
+          const totalBytes = match ? Number(match[1]) : (currentItem.size ?? 0);
+          const truncated =
+            (currentItem.size ?? 0) > MAX_TEXT_BYTES || totalBytes > MAX_TEXT_BYTES;
           const buf = await r.arrayBuffer();
           const bytes = new Uint8Array(buf);
           const checkLen = Math.min(bytes.length, 8192);
@@ -369,6 +413,7 @@ export function PreviewModal() {
           };
         })
         .then(({ text, charset, truncated, binary }) => {
+          if (cancelled) return;
           if (binary) {
             setIsBinaryDetected(true);
           } else {
@@ -379,14 +424,31 @@ export function PreviewModal() {
           }
           setLoadingText(false);
         })
-        .catch(() => {
-          setTextContent(t("加载文本内容失败", "Failed to load text content"));
+        .catch((err) => {
+          if (cancelled || err?.name === "AbortError") return;
+          setTextContent(tRef.current("加载文本内容失败", "Failed to load text content"));
           setLoadingText(false);
         });
     } else {
       setTextContent(null);
     }
-  }, [item, kind, previewUrl, previewAutoEdit, showToast, t]);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [itemPath, kind, previewUrl]);
+
+  useEffect(() => {
+    if (!previewAutoEdit) {
+      autoEditHandledPathRef.current = null;
+      return;
+    }
+    if (itemPath && kind === "text" && autoEditHandledPathRef.current !== itemPath) {
+      autoEditHandledPathRef.current = itemPath;
+      startEditing();
+    }
+  }, [itemPath, kind, previewAutoEdit, startEditing]);
 
   const handleDownload = () => {
     if (!item) return;
@@ -560,6 +622,9 @@ export function PreviewModal() {
                       onClick={() => {
                         setIsEditing(false);
                         setEditContent(textContent || "");
+                        if (previewAutoEdit) {
+                          useFileStore.setState({ previewAutoEdit: false });
+                        }
                       }}
                     >
                       <X className="w-3.5 h-3.5" /> {t("取消", "Cancel")}

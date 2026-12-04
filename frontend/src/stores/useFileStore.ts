@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { create } from "zustand";
 import {
   ConfirmDialogOptions,
@@ -264,7 +265,7 @@ export function useI18n() {
   const localeAuto = useFileStore((s) => s.localeAuto);
   const setLocale = useFileStore((s) => s.setLocale);
   const isEn = locale === "en";
-  const t = <T = string>(zh: T, en: T): T => (isEn ? en : zh);
+  const t = useCallback(<T = string>(zh: T, en: T): T => (isEn ? en : zh), [isEn]);
   return { locale, isEn, localeAuto, setLocale, t };
 }
 
